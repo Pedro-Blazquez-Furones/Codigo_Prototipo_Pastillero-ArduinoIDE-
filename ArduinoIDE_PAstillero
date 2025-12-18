@@ -1,0 +1,277 @@
+/*
+ * ==========================================================
+ * PROYECTO PASTILLERO - SOLUCIÓN BROWNOUT + BLUETOOTH
+ * ==========================================================
+ */
+
+// --- LIBRERÍAS ---
+#include "HX711.h"
+#include <ESP32Servo.h>
+#include "BluetoothSerial.h"
+
+// --- LIBRERÍAS PARA EVITAR REINICIOS (BROWNOUT) ---
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
+
+// --- BLUETOOTH ---
+BluetoothSerial SerialBT;
+
+// --- PINES SENSOR DE PESO (HX711) ---
+#define HX711_DT1 16
+#define HX711_SCK1 17
+#define HX711_DT2 25 
+#define HX711_SCK2 27 
+
+// --- PINES PERIFÉRICOS ---
+const int LED_PIN_1 = 13; 
+const int LED_PIN_2 = 32; 
+const int BUZZER_PIN = 4; 
+
+// --- PINES DE LOS SERVOS ---
+const int SERVO_A = 5;
+const int SERVO_B = 15;
+const int SERVO_C = 18;
+const int SERVO_D = 19;
+const int SERVO_E = 12; 
+
+// --- OBJETOS ---
+HX711 balanza1; 
+HX711 balanza2; 
+Servo servoA, servoB, servoC, servoD, servoE;
+
+// --- CONFIGURACIÓN ---
+float factor_calibracion1 = 0; 
+float factor_calibracion2 = 0; 
+const float PESO_CALIBRACION = 2; 
+const int num_promedio = 30; 
+const float UMBRAL_RUIDO_CERO = 0.50; 
+const float UMBRAL_DETECCION = 0.50; 
+
+bool invert_sign1 = false; 
+bool invert_sign2 = false; 
+
+// --- VARIABLES LÓGICA ---
+int numA = 0, numB = 0, numC = 0;
+bool pastillas_esperando_recogida = false;
+unsigned long tiempo_dispensacion = 0;
+const long TIMEOUT_RECOGIDA = 15000; 
+
+// Prototipos
+void emitirAviso(int repeticiones, int duracion_ms);
+void esperarConfirmacionUsuario();
+void gestionarComando(String cmd, Stream& canalRespuesta);
+bool parsearComando(String cmd);
+void ejecutarSecuencia(Stream& canalRespuesta);
+void moverServo(Servo* servo, int cantidad, char nombre, Stream& canalRespuesta, int anguloAbierto);
+void gestionarRecogidaYTimeout();
+void descartarPastillas();
+
+// =================================================================
+// SETUP
+// =================================================================
+void setup() {
+  // 1. DESACTIVAR DETECTOR DE BAJADA DE TENSIÓN (BROWNOUT)
+  // Esto evita que la placa se reinicie cuando el Bluetooth da el "chispazo" de energía
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); 
+  
+  Serial.begin(115200);
+  Serial.println("\n\n=== INICIANDO CON PROTECCIÓN ANTI-REINICIO ===");
+
+  // 2. INICIAR BLUETOOTH AHORA (Antes de cargar servos)
+  // Lo encendemos primero para que el sistema ya esté estable al calibrar
+  Serial.println("Iniciando Bluetooth primero...");
+  SerialBT.begin("Pastillero_BT");
+  delay(500); // Dar tiempo a estabilizar
+
+  // 3. INICIALIZAR SENSORES
+  balanza1.begin(HX711_DT1, HX711_SCK1);
+  balanza2.begin(HX711_DT2, HX711_SCK2);
+  
+  // --- FASE 1: TARADO ---
+  Serial.println("\n[PASO 1/4] ESTABLECER CERO");
+  Serial.println(">> Asegúrate de que los paneles estén VACÍOS.");
+  Serial.println(">> Escribe 'c' y pulsa Enter...");
+  esperarConfirmacionUsuario(); 
+
+  Serial.println("Tarando...");
+  balanza1.tare(num_promedio);
+  balanza2.tare(num_promedio);
+
+  // --- FASE 2: CALIBRACIÓN SENSOR 1 ---
+  Serial.println("\n[PASO 2/4] CALIBRAR SENSOR 1");
+  Serial.print(">> Coloca "); Serial.print(PESO_CALIBRACION); Serial.println("g en PANEL 1.");
+  Serial.println(">> Escribe 'c' y pulsa Enter...");
+  esperarConfirmacionUsuario();
+
+  float lectura1 = balanza1.get_units(num_promedio); 
+  factor_calibracion1 = lectura1 / PESO_CALIBRACION;
+  if (factor_calibracion1 < 0) invert_sign1 = false; else invert_sign1 = true;
+  balanza1.set_scale(factor_calibracion1);
+
+  // --- FASE 3: CALIBRACIÓN SENSOR 2 ---
+  Serial.println("\n[PASO 3/4] CALIBRAR SENSOR 2");
+  Serial.println(">> Pesa en PANEL 2.");
+  Serial.println(">> Escribe 'c' y pulsa Enter...");
+  esperarConfirmacionUsuario();
+
+  float lectura2 = balanza2.get_units(num_promedio);
+  factor_calibracion2 = lectura2 / PESO_CALIBRACION;
+  if (factor_calibracion2 < 0) invert_sign2 = false; else invert_sign2 = true;
+  balanza2.set_scale(factor_calibracion2);
+
+  // --- FASE 4: FINALIZAR ---
+  Serial.println("\n[PASO 4/4] FINALIZAR");
+  Serial.println(">> RETIRA EL PESO.");
+  Serial.println(">> Esperando 10 segundos...");
+  delay(10000);
+  
+  balanza1.tare(num_promedio);
+  balanza2.tare(num_promedio);
+
+  // 4. INICIALIZAR PERIFÉRICOS
+  Serial.println("Conectando Servos...");
+  
+  pinMode(LED_PIN_1, OUTPUT);
+  pinMode(LED_PIN_2, OUTPUT); 
+  pinMode(BUZZER_PIN, OUTPUT); 
+  digitalWrite(BUZZER_PIN, LOW); 
+
+  // Conectar servos suavemente
+  servoA.attach(SERVO_A); servoA.write(0); delay(200);
+  servoB.attach(SERVO_B); servoB.write(0); delay(200);
+  servoC.attach(SERVO_C); servoC.write(0); delay(200);
+  servoD.attach(SERVO_D); servoD.write(0); delay(200);
+  servoE.attach(SERVO_E); servoE.write(180); delay(200);
+  
+  emitirAviso(1, 200);
+
+  Serial.println("\n--------------------------------------------");
+  Serial.println(" SISTEMA LISTO (MODO ESTABLE)");
+  Serial.println("--------------------------------------------");
+}
+
+void loop() {
+  if (Serial.available() && !pastillas_esperando_recogida) {
+    String cmd = Serial.readStringUntil('\n'); 
+    cmd.trim(); cmd.toUpperCase();
+    if(cmd.length() > 0) gestionarComando(cmd, Serial); 
+  }
+
+  if (SerialBT.available() && !pastillas_esperando_recogida) {
+    String cmd = SerialBT.readStringUntil('\n'); 
+    cmd.trim(); cmd.toUpperCase();
+    if(cmd.length() > 0) gestionarComando(cmd, SerialBT);
+  }
+
+  gestionarRecogidaYTimeout();
+  delay(50); 
+}
+
+// --- FUNCIONES AUXILIARES ---
+
+void emitirAviso(int repeticiones, int duracion_ms) {
+  for (int i = 0; i < repeticiones; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    digitalWrite(LED_PIN_1, HIGH);
+    digitalWrite(LED_PIN_2, HIGH);
+    delay(duracion_ms);
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(LED_PIN_1, LOW);
+    digitalWrite(LED_PIN_2, LOW);
+    delay(100); 
+  }
+}
+
+void esperarConfirmacionUsuario() {
+  while (Serial.available()) Serial.read(); 
+  while (Serial.available() == 0) { delay(100); }
+  while (Serial.available()) Serial.read(); 
+}
+
+void gestionarComando(String cmd, Stream& canalRespuesta) {
+  if (parsearComando(cmd)) {
+    canalRespuesta.println("OK. Ejecutando...");
+    ejecutarSecuencia(canalRespuesta);
+  } else {
+    canalRespuesta.println("Error formato.");
+  }
+}
+
+bool parsearComando(String cmd) {
+  numA = 0; numB = 0; numC = 0;
+  int indexA = cmd.indexOf('A');
+  int indexB = cmd.indexOf('B');
+  int indexC = cmd.indexOf('C');
+  if (indexA == -1 || indexB == -1 || indexC == -1) return false;
+  numA = cmd.substring(indexA + 1, indexB).toInt();
+  numB = cmd.substring(indexB + 1, indexC).toInt();
+  numC = cmd.substring(indexC + 1).toInt();
+  return true;
+}
+
+void ejecutarSecuencia(Stream& canalRespuesta) {
+  emitirAviso(2, 200); 
+  moverServo(&servoA, numA, 'A', canalRespuesta, 90);
+  moverServo(&servoB, numB, 'B', canalRespuesta, 90);
+  moverServo(&servoC, numC, 'C', canalRespuesta, 90);
+  
+  canalRespuesta.println("Dispensado. Verificando peso...");
+  emitirAviso(3, 500); 
+  delay(1500); 
+
+  float peso1 = balanza1.get_units(num_promedio);
+  if (invert_sign1) peso1 = -peso1; 
+  float peso2 = balanza2.get_units(num_promedio);
+  if (invert_sign2) peso2 = -peso2; 
+  float peso_total = peso1 + peso2; 
+
+  canalRespuesta.print("Total: "); canalRespuesta.print(peso_total, 2); canalRespuesta.println("g");
+
+  if (peso_total > UMBRAL_DETECCION) {
+    canalRespuesta.println(">> DETECTADO. Esperando recogida...");
+    pastillas_esperando_recogida = true;
+    tiempo_dispensacion = millis();
+    emitirAviso(1, 100); 
+  } else {
+    canalRespuesta.println(">> NO DETECTADO.");
+    pastillas_esperando_recogida = false;
+    emitirAviso(5, 50);
+  }
+}
+
+void moverServo(Servo* servo, int cantidad, char nombre, Stream& canalRespuesta, int anguloAbierto) {
+  if (cantidad <= 0) return;
+  canalRespuesta.print("S-"); canalRespuesta.print(nombre); canalRespuesta.println(" moviendo...");
+  for (int i = 0; i < cantidad; i++) {
+    servo->write(anguloAbierto); delay(800); 
+    servo->write(0); delay(1000); 
+  }
+}
+
+void gestionarRecogidaYTimeout() {
+  if (!pastillas_esperando_recogida) return; 
+  float p1 = balanza1.get_units(20); if (invert_sign1) p1 = -p1;
+  float p2 = balanza2.get_units(20); if (invert_sign2) p2 = -p2;
+  
+  if ((p1 + p2) < UMBRAL_RUIDO_CERO) {
+    Serial.println(">> RECOGIDA EXITOSA");
+    pastillas_esperando_recogida = false;
+    emitirAviso(2, 100); 
+    delay(500); balanza1.tare(20); balanza2.tare(20);
+  }
+
+  if (millis() - tiempo_dispensacion > TIMEOUT_RECOGIDA) {
+    Serial.println(">> TIMEOUT. Descartando...");
+    pastillas_esperando_recogida = false;
+    emitirAviso(5, 100); 
+    descartarPastillas();
+  }
+}
+
+void descartarPastillas() {
+  servoD.write(90); delay(300);
+  servoE.write(90); delay(1000); 
+  servoD.write(0); delay(300);
+  servoE.write(180); delay(1000);
+  balanza1.tare(num_promedio); balanza2.tare(num_promedio);
+}
